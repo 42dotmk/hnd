@@ -11,6 +11,9 @@ static const unsigned int vpad = 8;      /* inner vertical padding */
 static const unsigned int linespc = 2;   /* extra px between lines */
 static const unsigned int maxlines = 16; /* lines per notification cap */
 static const int atbottom = 0;           /* stack from the bottom edge */
+/* notifications kept in $XDG_STATE_HOME/hackable/hnd/history, one per
+ * line, oldest dropped first; 0 disables the log */
+static const unsigned int maxhistory = 500;
 static const char fontname[] =
     "Iosevka NFM:pixelsize=13"; /* fontconfig name, "monospace" as fallback */
 /* default timeout ms per urgency when the sender leaves it up to us;

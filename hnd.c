@@ -9,6 +9,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -60,6 +61,8 @@ static int dbusfd;
 static Notif *notifs; /* stb_ds array, in arrival order */
 static unsigned int nextid = 1;
 static volatile sig_atomic_t closereq;
+static char histpath[4096];
+static unsigned int histlines; /* lines currently in the history file */
 
 static void die(const char *msg) {
     fputs(msg, stderr);
@@ -148,6 +151,91 @@ static void stripmarkup(char *dst, const char *src, size_t size) {
         }
     }
     dst[o] = '\0';
+}
+
+/* copy src into dst as one log field: markup stripped, line breaks and
+ * tabs flattened to spaces */
+static void histfield(char *dst, const char *src, size_t size) {
+    char *p;
+
+    stripmarkup(dst, src, size);
+    for (p = dst; *p; p++)
+        if (*p == '\n' || *p == '\t' || *p == '\r')
+            *p = ' ';
+}
+
+/* $XDG_STATE_HOME/hackable/hnd/history; count what is already there */
+static void histinit(void) {
+    const char *st = getenv("XDG_STATE_HOME"), *home = getenv("HOME");
+    char *p;
+    FILE *f;
+    int c;
+
+    if (!maxhistory)
+        return;
+    if (st && *st)
+        snprintf(histpath, sizeof histpath, "%.4000s/hackable/hnd/history", st);
+    else
+        snprintf(histpath, sizeof histpath,
+                 "%.4000s/.local/state/hackable/hnd/history",
+                 home ? home : ".");
+    for (p = strchr(histpath + 1, '/'); p; p = strchr(p + 1, '/')) {
+        *p = '\0';
+        mkdir(histpath, 0700);
+        *p = '/';
+    }
+    if (!(f = fopen(histpath, "r")))
+        return;
+    while ((c = getc(f)) != EOF)
+        if (c == '\n')
+            histlines++;
+    fclose(f);
+}
+
+/* rewrite the history without its oldest lines once it passes the cap */
+static void histtrim(void) {
+    char tmp[sizeof histpath + 4];
+    unsigned int skip = histlines - maxhistory;
+    FILE *in, *out;
+    int c;
+
+    snprintf(tmp, sizeof tmp, "%s.new", histpath);
+    if (!(in = fopen(histpath, "r")))
+        return;
+    if (!(out = fopen(tmp, "w"))) {
+        fclose(in);
+        return;
+    }
+    while (skip && (c = getc(in)) != EOF)
+        if (c == '\n')
+            skip--;
+    while ((c = getc(in)) != EOF)
+        putc(c, out);
+    fclose(in);
+    if (fclose(out) == 0 && rename(tmp, histpath) == 0)
+        histlines = maxhistory;
+    else
+        remove(tmp);
+}
+
+/* append "date<TAB>app<TAB>summary<TAB>body" */
+static void histlog(const char *app, const char *summary, const char *body) {
+    char a[256], s[1024], b[4096], date[32];
+    time_t t = time(NULL);
+    FILE *f;
+
+    if (!maxhistory || !histpath[0])
+        return;
+    histfield(a, app, sizeof a);
+    histfield(s, summary, sizeof s);
+    histfield(b, body, sizeof b);
+    strftime(date, sizeof date, "%Y-%m-%d %H:%M", localtime(&t));
+    if (!(f = fopen(histpath, "a")))
+        return;
+    fprintf(f, "%s\t%s\t%s\t%s\n", date, a, s, b);
+    fclose(f);
+    if (++histlines > maxhistory)
+        histtrim();
 }
 
 static void addline(Notif *n, const char *s, int len) {
@@ -375,7 +463,7 @@ static void notify(DBusMessage *msg) {
     DBusMessageIter it, sub, entry, var;
     DBusMessage *reply;
     Notif *n = NULL, nn;
-    const char *summary, *body, *key, *s;
+    const char *app, *summary, *body, *key, *s;
     dbus_uint32_t rid, id;
     dbus_int32_t timeout;
     unsigned char byte;
@@ -385,7 +473,8 @@ static void notify(DBusMessage *msg) {
         senderr(msg, DBUS_ERROR_INVALID_ARGS, "bad Notify signature");
         return;
     }
-    dbus_message_iter_init(msg, &it); /* app_name, unused */
+    dbus_message_iter_init(msg, &it);
+    dbus_message_iter_get_basic(&it, &app);
     dbus_message_iter_next(&it);
     dbus_message_iter_get_basic(&it, &rid);
     dbus_message_iter_next(&it); /* app_icon, unused */
@@ -425,6 +514,9 @@ static void notify(DBusMessage *msg) {
             n = &notifs[i];
             break;
         }
+    /* updates to a live notification (progress, volume) are not logged */
+    if (!n)
+        histlog(app, summary, body);
     if (!n) {
         memset(&nn, 0, sizeof nn);
         nn.id = nextid++;
@@ -641,6 +733,7 @@ static void setup(void) {
     sigemptyset(&sa.sa_mask); /* no SA_RESTART: select must wake up */
     sigaction(SIGUSR1, &sa, NULL);
     XSync(dpy, False);
+    histinit();
 }
 
 static void run(void) {
